@@ -468,9 +468,74 @@ def check_one_date(date, train_codes, from_code, to_code, token,
     return changed
 
 
+# ---------------- 监控时间窗口（北京时间） ----------------
+def parse_hhmm(s, default_minutes=None):
+    """把 'HH:MM' 转成当天分钟数，'24:00' 转成 1440；无效返回默认值。"""
+    if s is None:
+        return default_minutes
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(s))
+    if not m:
+        return default_minutes
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h == 24 and mi == 0:
+        return 1440
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return default_minutes
+    return h * 60 + mi
+
+
+def load_active_window(cfg):
+    """读取监控时间窗口，返回 (start_min, end_min)，默认北京时间 07:30-24:00。
+
+    支持三种写法：
+      "active_window": {"start": "07:30", "end": "24:00"}
+      "active_window": "07:30-24:00"
+      "active_window_start": "07:30" + "active_window_end": "24:00"（workflow 注入用）
+    起止相同视为全天；配置无效则回退默认值。
+    """
+    start, end = "07:30", "24:00"
+    raw = cfg.get("active_window")
+    if isinstance(raw, dict):
+        start, end = raw.get("start", start), raw.get("end", end)
+    elif isinstance(raw, str) and "-" in raw:
+        parts = raw.split("-", 1)
+        start, end = parts[0], parts[1]
+    if cfg.get("active_window_start"):
+        start = cfg["active_window_start"]
+    if cfg.get("active_window_end"):
+        end = cfg["active_window_end"]
+    s, e = parse_hhmm(start, 450), parse_hhmm(end, 1440)
+    if s == e:
+        return 0, 1440      # 起止相同视为全天
+    return s, e
+
+
+def in_active_window(now, start_min, end_min):
+    """当前北京时间是否落在窗口内，支持跨午夜窗口（如 22:00-02:00）。"""
+    cur = now.hour * 60 + now.minute
+    if start_min < end_min:
+        return start_min <= cur < end_min
+    return cur >= start_min or cur < end_min
+
+
+def window_desc(start_min, end_min):
+    def fmt(v):
+        return "24:00" if v == 1440 else f"{v // 60:02d}:{v % 60:02d}"
+    if (start_min, end_min) == (0, 1440):
+        return "全天 00:00-24:00"
+    return f"{fmt(start_min)}-{fmt(end_min)}"
+
+
 # ---------------- 主流程 ----------------
 def main():
     cfg = load_config()
+    start_min, end_min = load_active_window(cfg)
+    now = now_bj()
+    log(f"监控时间窗口（北京时间）：{window_desc(start_min, end_min)}；当前 {now:%H:%M:%S}")
+    if not in_active_window(now, start_min, end_min):
+        log("当前不在监控时间窗口内，本次跳过（不查询、不推送）")
+        return
+
     train_codes = load_train_codes(cfg)
     from_name = cfg["from_station"]
     to_name = cfg["to_station"]
