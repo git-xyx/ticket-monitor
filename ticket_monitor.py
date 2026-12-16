@@ -367,18 +367,21 @@ def build_message(tickets, seats_of_interest, min_tickets=0, date=""):
         f"<h3>🎉 {title}！</h3>"
         f"{date_line}"
         + "".join(blocks)
-        + f"<p style='color:#888'>检测到余票状态由「无」变「有」，仅提醒这一次。{threshold_note}</p>"
+        + f"<p style='color:#888'>检测到有票即提醒，每次运行都会推送。{threshold_note}</p>"
     )
     return html
 
 
 # ---------------- 单日期检查 ----------------
 def check_one_date(date, train_codes, from_code, to_code, token,
-                   seats_of_interest, min_tickets, state, session):
-    """检查单个日期下的多个车次，返回是否有状态变化（需要写回 state）。
+                   seats_of_interest, min_tickets, state, session, notify_mode="always"):
+    """检查单个日期下的多个车次，按 notify_mode 决定是否推送。
+
+    notify_mode="always"：只要检测到有票就推，每次运行都推，不依赖 state 去重。
+    notify_mode="on_change"：仅在「无票→有票」跳变时推一次（旧行为，保留可回退）。
 
     每个日期只调用一次 12306 查询接口，在返回的全部车次里逐个匹配
-    train_codes；每个车次独立去重，多个车次同时跳变时合并成一条推送。
+    train_codes；同一天多个车次有票合并成一条推送。
     """
     log(f"--- 查询日期 {date}（监控 {len(train_codes)} 趟车：{','.join(train_codes)}）---")
     try:
@@ -393,8 +396,8 @@ def check_one_date(date, train_codes, from_code, to_code, token,
     for t in tickets:
         by_code.setdefault(t["code"].upper(), []).append(t)
 
-    newly_available = []   # 本次「无票→有票」跳变的车次，收集后合并推送
-    changed = False
+    newly_available = []   # 本次检测到的有票车次，收集后合并推送
+    changed = False        # 是否需要写回 state（仅 on_change 模式用）
 
     for train_code in train_codes:
         matched = by_code.get(train_code, [])
@@ -415,32 +418,42 @@ def check_one_date(date, train_codes, from_code, to_code, token,
 
         has_ticket = any(seat_available(ticket["seats"].get(s, ""), min_tickets)
                          for s in seats_of_interest)
-        key = f"{date}|{train_code}|{from_code}|{to_code}"
-        prev = state.get(key, {}).get("has_ticket", False)
 
-        if has_ticket and not prev:
-            log(f"🎉 {date} 检测到 {train_code} 有票，加入本次推送")
-            newly_available.append(ticket)
-            state[key] = {"has_ticket": True, "notified_at": now_bj().isoformat()}
-            changed = True
-        elif not has_ticket and prev:
-            log(f"{date} {train_code} 又没票了，重置状态，等待下次跳变")
-            state[key] = {"has_ticket": False}
-            changed = True
+        if notify_mode == "on_change":
+            # 旧行为：仅「无票→有票」跳变时推一次
+            key = f"{date}|{train_code}|{from_code}|{to_code}"
+            prev = state.get(key, {}).get("has_ticket", False)
+            if has_ticket and not prev:
+                log(f"🎉 {date} 检测到 {train_code} 有票，加入本次推送")
+                newly_available.append(ticket)
+                state[key] = {"has_ticket": True, "notified_at": now_bj().isoformat()}
+                changed = True
+            elif not has_ticket and prev:
+                log(f"{date} {train_code} 又没票了，重置状态，等待下次跳变")
+                state[key] = {"has_ticket": False}
+                changed = True
+            else:
+                log(f"{date} {train_code} 当前{'有票(已提醒过，不重复)' if has_ticket else '无票'}，静默")
         else:
-            log(f"{date} {train_code} 当前{'有票(已提醒过，不重复)' if has_ticket else '无票'}，静默")
+            # always 模式：只要有票就推，不看历史状态
+            if has_ticket:
+                log(f"🎉 {date} 检测到 {train_code} 有票，加入本次推送（每次都推模式）")
+                newly_available.append(ticket)
+            else:
+                log(f"{date} {train_code} 当前无票，静默")
 
     # 同一天多个车次同时有票 → 合并为一条微信，避免连续轰炸
     if newly_available:
         codes = "/".join(t["code"] for t in newly_available)
         ok = pushplus(token, f"{codes} 有票提醒 · {date}",
                       build_message(newly_available, seats_of_interest, min_tickets, date))
-        if not ok:
-            # 推送失败：回滚本次有票状态，让下一轮能重新推送
+        if not ok and notify_mode == "on_change":
+            # on_change 推送失败：回滚本次有票状态，让下一轮能重新推送
             for t in newly_available:
                 state.pop(f"{date}|{t['code']}|{from_code}|{to_code}", None)
             changed = any(v.get("has_ticket") is False for k, v in state.items()
                           if k.startswith(f"{date}|"))
+        # always 模式推送失败无需回滚：下一轮本来就会重新检测并推送
     return changed
 
 
@@ -453,11 +466,15 @@ def main():
     token = cfg["pushplus_token"]
     seats_of_interest = cfg.get("seats", ["二等座", "无座"])
     min_tickets = int(cfg.get("min_tickets", 0))
+    notify_mode = str(cfg.get("notify_mode", "always")).strip().lower()
+    if notify_mode not in ("always", "on_change"):
+        notify_mode = "always"
 
     dates = resolve_dates(cfg)
     log(f"本次监控日期（北京时间自动计算）：{', '.join(dates)}")
     log(f"监控车次（{len(train_codes)} 趟）：{', '.join(train_codes)}")
     log(f"推送条件：席别 {seats_of_interest}，数字余票需 >{min_tickets} 张（'有'视为充足）")
+    log(f"推送模式：{'每次检测到有票都推' if notify_mode == 'always' else '仅无票→有票跳变推一次'}")
 
     session = requests.Session()
     mapping = load_stations()
@@ -465,13 +482,13 @@ def main():
     to_code = resolve_station(to_name, mapping)
     log(f"{from_name}({from_code}) -> {to_name}({to_code})")
 
-    state = prune_state(load_state())
+    state = prune_state(load_state()) if notify_mode == "on_change" else {}
     changed = False
     for date in dates:
         if check_one_date(date, train_codes, from_code, to_code, token,
-                          seats_of_interest, min_tickets, state, session):
+                          seats_of_interest, min_tickets, state, session, notify_mode):
             changed = True
-    if changed:
+    if changed and notify_mode == "on_change":
         save_state(state)
 
 
