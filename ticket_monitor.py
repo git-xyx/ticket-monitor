@@ -346,8 +346,13 @@ def pushplus(token, title, content, template="html", channel="wechat"):
     return False
 
 
-def build_message(tickets, seats_of_interest, min_tickets=0, date=""):
-    """tickets: 一个或多个车次 dict。多个车次合并成一条消息，避免连续轰炸。"""
+def build_message(tickets, seats_of_interest, min_tickets=0, date="", check_time=None):
+    """tickets: 一个或多个车次 dict。多个车次合并成一条消息，避免连续轰炸。
+
+    check_time 用于生成检测时间戳，让每次推送内容不同，规避 PushPlus
+    对「相同内容」的限流（code=999 请勿频繁推送相同内容）。
+    """
+    check_time = check_time or now_bj()
     blocks = []
     for ticket in tickets:
         rows = []
@@ -363,11 +368,13 @@ def build_message(tickets, seats_of_interest, min_tickets=0, date=""):
     threshold_note = f"（数字余票需 &gt;{min_tickets} 张才算有票）" if min_tickets > 0 else ""
     date_line = f"<p>📅 出发日期：<b>{date}</b></p>" if date else ""
     title = "有票提醒" if len(tickets) == 1 else f"{len(tickets)} 趟车有票提醒"
+    stamp = check_time.strftime("%m-%d %H:%M:%S")
     html = (
         f"<h3>🎉 {title}！</h3>"
         f"{date_line}"
         + "".join(blocks)
         + f"<p style='color:#888'>检测到有票即提醒，每次运行都会推送。{threshold_note}</p>"
+        + f"<p style='color:#888'>🕐 检测时间：{stamp}</p>"
     )
     return html
 
@@ -445,8 +452,12 @@ def check_one_date(date, train_codes, from_code, to_code, token,
     # 同一天多个车次同时有票 → 合并为一条微信，避免连续轰炸
     if newly_available:
         codes = "/".join(t["code"] for t in newly_available)
-        ok = pushplus(token, f"{codes} 有票提醒 · {date}",
-                      build_message(newly_available, seats_of_interest, min_tickets, date))
+        # 标题与正文都带检测时间戳，确保每次推送内容不同，规避 PushPlus
+        # 的「请勿频繁推送相同内容」限流（code=999）。
+        check_time = now_bj()
+        title = f"{codes} 有票提醒 · {date} · {check_time:%H:%M:%S}"
+        ok = pushplus(token, title,
+                      build_message(newly_available, seats_of_interest, min_tickets, date, check_time))
         if not ok and notify_mode == "on_change":
             # on_change 推送失败：回滚本次有票状态，让下一轮能重新推送
             for t in newly_available:
