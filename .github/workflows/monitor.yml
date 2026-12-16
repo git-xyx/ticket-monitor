@@ -1,12 +1,15 @@
 name: 火车票余票监控
 
 # ⏰ GitHub Actions 的 cron 使用 UTC 时间（北京时间 = UTC + 8）
-#   '*/10 * * * *'             每 10 分钟（全天 24 小时）
-#   '*/10 22,23,0-14 * * *'    北京时间 06:00 - 22:59（推荐，避开深夜无意义查询）
-# 说明：10 分钟是比 5 分钟更稳的间隔，被调度系统丢弃的概率更低（详见部署说明）。
+#   目标窗口：北京时间 07:30 - 24:00（= UTC 23:30 - 16:00），每 10 分钟
+#   '30,40,50 23 * * *'   UTC 23:30/40/50 → 北京 07:30/40/50
+#   '*/10 0-15 * * *'     UTC 00:00-15:50 → 北京 08:00-23:50
+# 说明：内置 schedule 在本账号上不触发，实际由 cron-job.org 每 10 分钟调 API 触发；
+#       主程序另有北京时间窗口守卫做双保险，窗口外触发会直接跳过。
 on:
   schedule:
-    - cron: '*/10 22,23,0-14 * * *'
+    - cron: '30,40,50 23 * * *'
+    - cron: '*/10 0-15 * * *'
   workflow_dispatch:  # 允许在网页手动点 "Run workflow" 做测试
 
 # 避免上一次没跑完时新的运行重叠
@@ -48,6 +51,8 @@ jobs:
           SEATS: ${{ vars.SEATS }}
           MIN_TICKETS: ${{ vars.MIN_TICKETS }}
           NOTIFY_MODE: ${{ vars.NOTIFY_MODE }}
+          ACTIVE_WINDOW_START: ${{ vars.ACTIVE_WINDOW_START }}
+          ACTIVE_WINDOW_END: ${{ vars.ACTIVE_WINDOW_END }}
           TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: |
           python3 - <<'PY'
@@ -78,6 +83,9 @@ jobs:
           # 推送模式：默认 always（每次检测到有票都推）；填 on_change 则只在跳变时推一次
           nmode = os.environ.get("NOTIFY_MODE", "always").strip().lower()
           cfg["notify_mode"] = nmode if nmode in ("always", "on_change") else "always"
+          # 监控时间窗口（北京时间），默认 07:30-24:00
+          cfg["active_window_start"] = os.environ.get("ACTIVE_WINDOW_START", "07:30").strip() or "07:30"
+          cfg["active_window_end"] = os.environ.get("ACTIVE_WINDOW_END", "24:00").strip() or "24:00"
           # 节假日调整：默认开启；传 "false" 关闭
           cfg["holiday_shift"] = os.environ.get("HOLIDAY_SHIFT", "true").strip().lower() != "false"
           raw_holidays = os.environ.get("CUSTOM_HOLIDAYS", "").strip()
@@ -105,6 +113,7 @@ jobs:
                 "| 车次:", "/".join(train_codes), f"({len(train_codes)}趟)",
                 "| 日期:", desc, "| 席别:", cfg["seats"], "| 余票需 >", cfg["min_tickets"], "张",
                 "| 推送模式:", "每次都推" if cfg["notify_mode"] == "always" else "跳变推一次",
+                "| 监控窗口(北京):", cfg["active_window_start"], "-", cfg["active_window_end"],
                 "| 自定义节假日:", len(cfg["custom_holidays"]), "条")
           PY
 
