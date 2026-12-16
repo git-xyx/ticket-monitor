@@ -12,5 +12,6 @@
     "无座"
   ],
   "min_tickets": 3,
+  "notify_mode": "always",
   "pushplus_token": "REPLACE_WITH_PUSHPLUS_TOKEN_IN_GITHUB_SECRETS"
 }
