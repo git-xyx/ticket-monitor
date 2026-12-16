@@ -13,5 +13,6 @@
   ],
   "min_tickets": 3,
   "notify_mode": "always",
+  "active_window": {"start": "07:30", "end": "24:00"},
   "pushplus_token": "REPLACE_WITH_PUSHPLUS_TOKEN_IN_GITHUB_SECRETS"
 }
