@@ -1,0 +1,116 @@
+name: 火车票余票监控
+
+# ⏰ GitHub Actions 的 cron 使用 UTC 时间（北京时间 = UTC + 8）
+#   '*/5 * * * *'              每 5 分钟（全天 24 小时）
+#   '*/5 22,23,0-14 * * *'     北京时间 06:00 - 22:59（推荐，避开深夜无意义查询）
+# 说明：免费版定时在高峰期可能延迟几分钟，抢票场景请知悉（详见部署说明）。
+on:
+  schedule:
+    - cron: '*/5 22,23,0-14 * * *'
+  workflow_dispatch:  # 允许在网页手动点 "Run workflow" 做测试
+
+# 避免上一次没跑完时新的运行重叠
+concurrency:
+  group: ticket-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # 需要写权限，把去重状态 state.json 提交回仓库
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 检出仓库代码（含最新的去重状态 state.json）
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: pip install requests
+
+      - name: 注入配置（车次信息来自 Variables，token 来自 Secrets）
+        env:
+          FROM_STATION: ${{ vars.FROM_STATION }}
+          TO_STATION: ${{ vars.TO_STATION }}
+          TRAIN_CODE: ${{ vars.TRAIN_CODE }}
+          DATE_MODE: ${{ vars.DATE_MODE }}
+          TARGET_WEEKDAY: ${{ vars.TARGET_WEEKDAY }}
+          WEEKS_AHEAD: ${{ vars.WEEKS_AHEAD }}
+          DATE: ${{ vars.DATE }}
+          HOLIDAY_SHIFT: ${{ vars.HOLIDAY_SHIFT }}
+          CUSTOM_HOLIDAYS: ${{ vars.CUSTOM_HOLIDAYS }}
+          SEATS: ${{ vars.SEATS }}
+          MIN_TICKETS: ${{ vars.MIN_TICKETS }}
+          TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          required = ["FROM_STATION", "TO_STATION", "TRAIN_CODE", "TOKEN"]
+          missing = [k for k in required if not os.environ.get(k)]
+          if missing:
+              raise SystemExit(f"缺少必要配置，请在仓库 Settings 里设置: {', '.join(missing)}")
+          mode = os.environ.get("DATE_MODE", "weekday")
+          cfg = {
+              "from_station": os.environ["FROM_STATION"],
+              "to_station": os.environ["TO_STATION"],
+              "train_code": os.environ["TRAIN_CODE"],
+              "seats": [s.strip() for s in os.environ.get("SEATS", "二等座,无座").split(",") if s.strip()],
+              "min_tickets": int(os.environ.get("MIN_TICKETS", "3")),
+              "pushplus_token": os.environ["TOKEN"],
+          }
+          # 节假日调整：默认开启；传 "false" 关闭
+          cfg["holiday_shift"] = os.environ.get("HOLIDAY_SHIFT", "true").strip().lower() != "false"
+          raw_holidays = os.environ.get("CUSTOM_HOLIDAYS", "").strip()
+          if raw_holidays:
+              try:
+                  cfg["custom_holidays"] = json.loads(raw_holidays)
+              except json.JSONDecodeError:
+                  raise SystemExit("CUSTOM_HOLIDAYS 不是合法 JSON，请检查格式")
+          else:
+              cfg["custom_holidays"] = []
+          if mode == "weekday":
+              cfg["date_mode"] = "weekday"
+              cfg["target_weekday"] = int(os.environ.get("TARGET_WEEKDAY", "5"))  # 5=周五
+              cfg["weeks_ahead"] = int(os.environ.get("WEEKS_AHEAD", "2"))
+              desc = f"自动未来 {cfg['weeks_ahead']} 个周{cfg['target_weekday']}"
+          else:
+              cfg["date_mode"] = "fixed"
+              cfg["date"] = os.environ.get("DATE", "")
+              desc = cfg["date"]
+          if cfg["holiday_shift"]:
+              desc += " | 节假日自动改监控节前一天"
+          with open("config.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, ensure_ascii=False, indent=2)
+          print("配置注入完成:", cfg["from_station"], "->", cfg["to_station"], cfg["train_code"],
+                "| 日期:", desc, "| 席别:", cfg["seats"], "| 余票需 >", cfg["min_tickets"], "张",
+                "| 自定义节假日:", len(cfg["custom_holidays"]), "条")
+          PY
+
+      - name: 运行余票监控脚本
+        run: python3 ticket_monitor.py
+
+      - name: 把更新后的去重状态提交回仓库
+        run: |
+          git config user.name "ticket-monitor-bot"
+          git config user.email "ticket-monitor-bot@users.noreply.github.com"
+          git add state.json stations.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "状态无变化，无需提交"
+          else
+            git commit -m "chore: update ticket monitor state [skip ci]"
+            git push
+          fi
+
+      - name: 输出运行日志（排查用）
+        if: always()
+        run: |
+          echo "===== state.json ====="
+          cat state.json 2>/dev/null || echo "(无状态文件)"
+          echo "===== monitor.log 末尾 ====="
+          tail -20 monitor.log 2>/dev/null || echo "(无日志)"
