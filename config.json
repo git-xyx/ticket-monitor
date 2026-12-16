@@ -1,0 +1,16 @@
+{
+  "from_station": "杭州东",
+  "to_station": "上海虹桥",
+  "train_code": "G1616",
+  "date_mode": "weekday",
+  "target_weekday": 5,
+  "weeks_ahead": 2,
+  "holiday_shift": true,
+  "custom_holidays": [],
+  "seats": [
+    "二等座",
+    "无座"
+  ],
+  "min_tickets": 3,
+  "pushplus_token": "REPLACE_WITH_PUSHPLUS_TOKEN_IN_GITHUB_SECRETS"
+}
