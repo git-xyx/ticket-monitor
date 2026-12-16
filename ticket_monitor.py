@@ -63,6 +63,30 @@ def load_config():
         return json.load(f)
 
 
+def load_train_codes(cfg):
+    """读取要监控的车次列表。
+
+    优先 config.train_codes（数组），兼容旧的 train_code（字符串或数组）。
+    统一转大写、去空白、去重保序。允许同时监控多个车次。
+    """
+    raw = cfg.get("train_codes")
+    if raw is None:
+        raw = cfg.get("train_code", [])
+    if isinstance(raw, str):
+        raw = [raw]
+    codes, seen = [], set()
+    for item in raw:
+        # 兼容字符串元素里带逗号/中文逗号的情况（如 ["D2282,G1616"]）
+        for c in str(item).replace("，", ",").split(","):
+            c = c.strip().upper()
+            if c and c not in seen:
+                seen.add(c)
+                codes.append(c)
+    if not codes:
+        raise ValueError("未配置任何车次：请在 config.json 填 train_codes 数组或 train_code")
+    return codes
+
+
 # ---------------- 日期自动计算 ----------------
 # 内置法定节假日「放假区间」（含首尾），依据国务院办公厅每年发布的通知。
 # 用途：若目标日期落在假期内，则改监控「节前一天」（假期开始日 - 1），假期当天不再监控。
@@ -322,30 +346,41 @@ def pushplus(token, title, content, template="html", channel="wechat"):
     return False
 
 
-def build_message(ticket, seats_of_interest, min_tickets=0, date=""):
-    rows = []
-    for s in seats_of_interest:
-        val = ticket["seats"].get(s, "--")
-        val = val if val else "--"
-        mark = "✅达标" if seat_available(val, min_tickets) else "❌未达标"
-        rows.append(f"<li>{s}：<b>{val}</b>　{mark}</li>")
+def build_message(tickets, seats_of_interest, min_tickets=0, date=""):
+    """tickets: 一个或多个车次 dict。多个车次合并成一条消息，避免连续轰炸。"""
+    blocks = []
+    for ticket in tickets:
+        rows = []
+        for s in seats_of_interest:
+            val = ticket["seats"].get(s, "--")
+            val = val if val else "--"
+            mark = "✅达标" if seat_available(val, min_tickets) else "❌未达标"
+            rows.append(f"<li>{s}：<b>{val}</b>　{mark}</li>")
+        blocks.append(
+            f"<p><b>🚄 {ticket['code']}</b>　⏰ {ticket['start_time']} 出发 → {ticket['arrive_time']} 到达</p>"
+            f"<ul>{''.join(rows)}</ul>"
+        )
     threshold_note = f"（数字余票需 &gt;{min_tickets} 张才算有票）" if min_tickets > 0 else ""
     date_line = f"<p>📅 出发日期：<b>{date}</b></p>" if date else ""
+    title = "有票提醒" if len(tickets) == 1 else f"{len(tickets)} 趟车有票提醒"
     html = (
-        f"<h3>🚄 {ticket['code']} 有票啦！</h3>"
+        f"<h3>🎉 {title}！</h3>"
         f"{date_line}"
-        f"<p>⏰ {ticket['start_time']} 出发 → {ticket['arrive_time']} 到达</p>"
-        f"<ul>{''.join(rows)}</ul>"
-        f"<p style='color:#888'>检测到余票状态由「无」变「有」，仅提醒这一次。{threshold_note}</p>"
+        + "".join(blocks)
+        + f"<p style='color:#888'>检测到余票状态由「无」变「有」，仅提醒这一次。{threshold_note}</p>"
     )
     return html
 
 
 # ---------------- 单日期检查 ----------------
-def check_one_date(date, train_code, from_code, to_code, token,
+def check_one_date(date, train_codes, from_code, to_code, token,
                    seats_of_interest, min_tickets, state, session):
-    """检查单个日期，返回是否有状态变化（需要写回 state）。"""
-    log(f"--- 查询日期 {date} ---")
+    """检查单个日期下的多个车次，返回是否有状态变化（需要写回 state）。
+
+    每个日期只调用一次 12306 查询接口，在返回的全部车次里逐个匹配
+    train_codes；每个车次独立去重，多个车次同时跳变时合并成一条推送。
+    """
+    log(f"--- 查询日期 {date}（监控 {len(train_codes)} 趟车：{','.join(train_codes)}）---")
     try:
         rows, _ = query_tickets(date, from_code, to_code, session)
     except Exception as e:
@@ -353,49 +388,66 @@ def check_one_date(date, train_code, from_code, to_code, token,
         return False
 
     tickets = [parse_ticket(r) for r in rows]
-    # 精确匹配车次号（忽略大小写）
-    matched = [t for t in tickets if t["code"].upper() == train_code]
-    if not matched:
-        log(f"日期 {date} 未找到车次 {train_code}（当天共 {len(tickets)} 趟车），跳过")
-        return False
+    # 按车次号建索引（忽略大小写），一次查询服务多个车次
+    by_code = {}
+    for t in tickets:
+        by_code.setdefault(t["code"].upper(), []).append(t)
 
-    # 同一车次可能有多条（不同席别区段），任一条有票即算
-    ticket = matched[0]
+    newly_available = []   # 本次「无票→有票」跳变的车次，收集后合并推送
+    changed = False
 
-    # 发车后停止监控该日：若当前北京时间已过该车发车时刻，车已开走，无需再查
-    start_time = ticket.get("start_time", "")
-    if re.match(r"^\d{2}:\d{2}$", start_time):
-        depart_dt = datetime.strptime(f"{date} {start_time}", "%Y-%m-%d %H:%M").replace(tzinfo=BJ_TZ)
-        if now_bj() >= depart_dt:
-            log(f"{date} {train_code} 已于 {start_time} 发车，停止监控该日")
-            return False
+    for train_code in train_codes:
+        matched = by_code.get(train_code, [])
+        if not matched:
+            log(f"日期 {date} 未找到车次 {train_code}（当天共 {len(tickets)} 趟车），跳过")
+            continue
 
-    has_ticket = any(seat_available(ticket["seats"].get(s, ""), min_tickets)
-                     for s in seats_of_interest)
-    key = f"{date}|{train_code}|{from_code}|{to_code}"
-    prev = state.get(key, {}).get("has_ticket", False)
+        # 同一车次可能有多条（不同席别区段），任一条有票即算
+        ticket = matched[0]
 
-    if has_ticket and not prev:
-        log(f"🎉 {date} 检测到 {train_code} 有票，准备推送")
-        ok = pushplus(token, f"{train_code} 有票提醒 · {date}",
-                      build_message(ticket, seats_of_interest, min_tickets, date))
-        if ok:
+        # 发车后停止监控该车次该日：已过发车时刻则车已开走
+        start_time = ticket.get("start_time", "")
+        if re.match(r"^\d{2}:\d{2}$", start_time):
+            depart_dt = datetime.strptime(f"{date} {start_time}", "%Y-%m-%d %H:%M").replace(tzinfo=BJ_TZ)
+            if now_bj() >= depart_dt:
+                log(f"{date} {train_code} 已于 {start_time} 发车，停止监控该车次该日")
+                continue
+
+        has_ticket = any(seat_available(ticket["seats"].get(s, ""), min_tickets)
+                         for s in seats_of_interest)
+        key = f"{date}|{train_code}|{from_code}|{to_code}"
+        prev = state.get(key, {}).get("has_ticket", False)
+
+        if has_ticket and not prev:
+            log(f"🎉 {date} 检测到 {train_code} 有票，加入本次推送")
+            newly_available.append(ticket)
             state[key] = {"has_ticket": True, "notified_at": now_bj().isoformat()}
-            return True
-        return False
-    elif not has_ticket and prev:
-        log(f"{date} {train_code} 又没票了，重置状态，等待下次跳变")
-        state[key] = {"has_ticket": False}
-        return True
-    else:
-        log(f"{date} {train_code} 当前{'有票(已提醒过，不重复)' if has_ticket else '无票'}，静默")
-        return False
+            changed = True
+        elif not has_ticket and prev:
+            log(f"{date} {train_code} 又没票了，重置状态，等待下次跳变")
+            state[key] = {"has_ticket": False}
+            changed = True
+        else:
+            log(f"{date} {train_code} 当前{'有票(已提醒过，不重复)' if has_ticket else '无票'}，静默")
+
+    # 同一天多个车次同时有票 → 合并为一条微信，避免连续轰炸
+    if newly_available:
+        codes = "/".join(t["code"] for t in newly_available)
+        ok = pushplus(token, f"{codes} 有票提醒 · {date}",
+                      build_message(newly_available, seats_of_interest, min_tickets, date))
+        if not ok:
+            # 推送失败：回滚本次有票状态，让下一轮能重新推送
+            for t in newly_available:
+                state.pop(f"{date}|{t['code']}|{from_code}|{to_code}", None)
+            changed = any(v.get("has_ticket") is False for k, v in state.items()
+                          if k.startswith(f"{date}|"))
+    return changed
 
 
 # ---------------- 主流程 ----------------
 def main():
     cfg = load_config()
-    train_code = str(cfg["train_code"]).strip().upper()
+    train_codes = load_train_codes(cfg)
     from_name = cfg["from_station"]
     to_name = cfg["to_station"]
     token = cfg["pushplus_token"]
@@ -404,18 +456,19 @@ def main():
 
     dates = resolve_dates(cfg)
     log(f"本次监控日期（北京时间自动计算）：{', '.join(dates)}")
+    log(f"监控车次（{len(train_codes)} 趟）：{', '.join(train_codes)}")
     log(f"推送条件：席别 {seats_of_interest}，数字余票需 >{min_tickets} 张（'有'视为充足）")
 
     session = requests.Session()
     mapping = load_stations()
     from_code = resolve_station(from_name, mapping)
     to_code = resolve_station(to_name, mapping)
-    log(f"车次 {train_code}　{from_name}({from_code}) -> {to_name}({to_code})")
+    log(f"{from_name}({from_code}) -> {to_name}({to_code})")
 
     state = prune_state(load_state())
     changed = False
     for date in dates:
-        if check_one_date(date, train_code, from_code, to_code, token,
+        if check_one_date(date, train_codes, from_code, to_code, token,
                           seats_of_interest, min_tickets, state, session):
             changed = True
     if changed:
