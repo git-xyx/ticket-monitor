@@ -47,6 +47,7 @@ jobs:
           CUSTOM_HOLIDAYS: ${{ vars.CUSTOM_HOLIDAYS }}
           SEATS: ${{ vars.SEATS }}
           MIN_TICKETS: ${{ vars.MIN_TICKETS }}
+          NOTIFY_MODE: ${{ vars.NOTIFY_MODE }}
           TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: |
           python3 - <<'PY'
@@ -74,6 +75,9 @@ jobs:
               "min_tickets": int(os.environ.get("MIN_TICKETS", "3")),
               "pushplus_token": os.environ["TOKEN"],
           }
+          # 推送模式：默认 always（每次检测到有票都推）；填 on_change 则只在跳变时推一次
+          nmode = os.environ.get("NOTIFY_MODE", "always").strip().lower()
+          cfg["notify_mode"] = nmode if nmode in ("always", "on_change") else "always"
           # 节假日调整：默认开启；传 "false" 关闭
           cfg["holiday_shift"] = os.environ.get("HOLIDAY_SHIFT", "true").strip().lower() != "false"
           raw_holidays = os.environ.get("CUSTOM_HOLIDAYS", "").strip()
@@ -100,6 +104,7 @@ jobs:
           print("配置注入完成:", cfg["from_station"], "->", cfg["to_station"],
                 "| 车次:", "/".join(train_codes), f"({len(train_codes)}趟)",
                 "| 日期:", desc, "| 席别:", cfg["seats"], "| 余票需 >", cfg["min_tickets"], "张",
+                "| 推送模式:", "每次都推" if cfg["notify_mode"] == "always" else "跳变推一次",
                 "| 自定义节假日:", len(cfg["custom_holidays"]), "条")
           PY
 
