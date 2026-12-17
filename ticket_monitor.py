@@ -87,109 +87,39 @@ def load_train_codes(cfg):
     return codes
 
 
-# ---------------- 日期自动计算 ----------------
-# 内置法定节假日「放假区间」（含首尾），依据国务院办公厅每年发布的通知。
-# 用途：若目标日期落在假期内，则改监控「节前一天」（假期开始日 - 1），假期当天不再监控。
-# 国务院每年 11 月左右发布次年安排，届时更新本表即可；
-# 也可在 config.json 的 custom_holidays 里追加，无需改代码。
-BUILTIN_HOLIDAYS = [
-    {"name": "元旦",   "start": "2027-01-01", "end": "2027-01-03"},
-    {"name": "春节",   "start": "2027-02-05", "end": "2027-02-13"},
-    {"name": "清明",   "start": "2027-04-03", "end": "2027-04-05"},
-    {"name": "劳动节", "start": "2027-05-01", "end": "2027-05-05"},
-    {"name": "端午",   "start": "2027-06-09", "end": "2027-06-09"},
-    {"name": "中秋",   "start": "2027-09-15", "end": "2027-09-15"},
-    {"name": "国庆",   "start": "2027-10-01", "end": "2027-10-07"},
-]
+# ---------------- 日期（全部显式配置） ----------------
+def load_dates(cfg):
+    """读取要监控的日期列表，完全以用户显式配置为准。
 
+    不再自动推算「未来几个周五」，也不再做节假日「节前一天」调整——
+    配哪天就查哪天，日期以配置里写的字符串为准（形如 YYYY-MM-DD）。
 
-def get_holidays(cfg):
-    """内置节假日 + 用户自定义节假日，按开始日期排序。"""
-    holidays = [dict(h) for h in BUILTIN_HOLIDAYS]
-    for h in cfg.get("custom_holidays", []):
-        holidays.append({
-            "name": h.get("name", "自定义假期"),
-            "start": h["start"],
-            "end": h.get("end", h["start"]),
-        })
-    holidays.sort(key=lambda x: x["start"])
-    return holidays
-
-
-def holiday_containing(d, holidays):
-    """日期 d（date 对象）若落在某假期内，返回该假期 dict，否则 None。"""
-    ds = d.isoformat()
-    for h in holidays:
-        if h["start"] <= ds <= h["end"]:
-            return h
-    return None
-
-
-def shift_before_holiday(d, holidays):
-    """若 d 落在假期内，返回 (节前一天, 假期信息)；否则返回 (d, None)。
-    节前一天若仍在假期内（极端连续假期），继续往前找直到非节假日。"""
-    h = holiday_containing(d, holidays)
-    if not h:
-        return d, None
-    prev = date.fromisoformat(h["start"]) - timedelta(days=1)
-    guard = 0
-    while True:
-        h2 = holiday_containing(prev, holidays)
-        if not h2 or guard >= 30:
-            break
-        prev = date.fromisoformat(h2["start"]) - timedelta(days=1)
-        h = h2
-        guard += 1
-    return prev, h
-
-
-def resolve_dates(cfg):
-    """根据配置算出要监控的日期列表（全部以北京时间为准）。
-
-    支持两种模式：
-    - date_mode = "weekday"：自动取未来 N 个指定星期几。
-        target_weekday：1=周一 ... 5=周五 ... 7=周日
-        weeks_ahead：取几个（默认 2）
-        "未来"不含今天：从明天开始往后找，每周自动滚动。
-    - date_mode = "fixed"：用配置里的 date（字符串或数组），向后兼容。
-
-    节假日调整（holiday_shift，默认开启）：若目标日期落在节假日放假区间内，
-    则改为监控「节前一天」（假期开始日 - 1），节假日当天不再监控。
+    优先 config.dates（数组），兼容旧的 config.date（字符串或数组）；
+    元素里允许带逗号/中文逗号（如 ["2026-12-18,2026-12-25"]），
+    统一去空白、校验 YYYY-MM-DD 格式、去重保序。
     """
-    mode = cfg.get("date_mode", "fixed")
-    if mode == "weekday":
-        target = int(cfg.get("target_weekday", 5))   # 默认周五
-        count = int(cfg.get("weeks_ahead", 2))       # 默认 2 个
-        if not 1 <= target <= 7:
-            raise ValueError("target_weekday 需在 1~7 之间（1=周一，7=周日）")
-        if count < 1:
-            raise ValueError("weeks_ahead 必须 >= 1")
-        py_weekday = target - 1                       # 转成 Python 的 0=周一 ~ 6=周日
-        today = now_bj().date()
-        d = today + timedelta(days=1)                 # 从明天起，"未来"不含今天
-        dates = []
-        while len(dates) < count:
-            if d.weekday() == py_weekday:
-                dates.append(d.isoformat())
-            d += timedelta(days=1)
-    else:
-        date_val = cfg.get("date")
-        dates = list(date_val) if isinstance(date_val, list) else [date_val]
-
-    # 节假日：把落在假期内的目标日替换为节前一天
-    if cfg.get("holiday_shift", True):
-        holidays = get_holidays(cfg)
-        adjusted = []
-        for ds in dates:
-            prev, h = shift_before_holiday(date.fromisoformat(ds), holidays)
-            if h:
-                log(f"📅 节假日调整：{ds}（{h['name']}假期 {h['start']}~{h['end']}）→ 改监控节前 {prev.isoformat()}")
-                adjusted.append(prev.isoformat())
-            else:
-                adjusted.append(ds)
-        # 去重保序（防止两个周五都落在同一假期被替换成同一天）
-        seen = set()
-        dates = [x for x in adjusted if not (x in seen or seen.add(x))]
+    raw = cfg.get("dates")
+    if raw is None:
+        raw = cfg.get("date", [])
+    if isinstance(raw, str):
+        raw = [raw]
+    dates, seen = [], set()
+    for item in raw:
+        for d in str(item).replace("，", ",").split(","):
+            d = d.strip()
+            if not d:
+                continue
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+                raise ValueError(f"日期格式错误：{d}（应为 YYYY-MM-DD，如 2026-12-18）")
+            try:
+                date.fromisoformat(d)   # 校验真实存在的日期（如排除 2026-02-30）
+            except ValueError:
+                raise ValueError(f"日期不合法：{d}")
+            if d not in seen:
+                seen.add(d)
+                dates.append(d)
+    if not dates:
+        raise ValueError("未配置任何日期：请在 config.json 填 dates 数组，如 [\"2026-12-18\", \"2026-12-25\"]")
     return dates
 
 
@@ -546,8 +476,8 @@ def main():
     if notify_mode not in ("always", "on_change"):
         notify_mode = "always"
 
-    dates = resolve_dates(cfg)
-    log(f"本次监控日期（北京时间自动计算）：{', '.join(dates)}")
+    dates = load_dates(cfg)
+    log(f"本次监控日期（来自配置）：{', '.join(dates)}")
     log(f"监控车次（{len(train_codes)} 趟）：{', '.join(train_codes)}")
     log(f"推送条件：席别 {seats_of_interest}，数字余票需 >{min_tickets} 张（'有'视为充足）")
     log(f"推送模式：{'每次检测到有票都推' if notify_mode == 'always' else '仅无票→有票跳变推一次'}")
