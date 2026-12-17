@@ -2,11 +2,7 @@
   "from_station": "杭州东",
   "to_station": "上海虹桥",
   "train_codes": ["G1616", "D2282"],
-  "date_mode": "weekday",
-  "target_weekday": 5,
-  "weeks_ahead": 2,
-  "holiday_shift": true,
-  "custom_holidays": [],
+  "dates": ["2026-12-18", "2026-12-25"],
   "seats": [
     "二等座",
     "无座"
