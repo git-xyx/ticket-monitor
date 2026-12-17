@@ -42,12 +42,7 @@ jobs:
           FROM_STATION: ${{ vars.FROM_STATION }}
           TO_STATION: ${{ vars.TO_STATION }}
           TRAIN_CODE: ${{ vars.TRAIN_CODE }}
-          DATE_MODE: ${{ vars.DATE_MODE }}
-          TARGET_WEEKDAY: ${{ vars.TARGET_WEEKDAY }}
-          WEEKS_AHEAD: ${{ vars.WEEKS_AHEAD }}
-          DATE: ${{ vars.DATE }}
-          HOLIDAY_SHIFT: ${{ vars.HOLIDAY_SHIFT }}
-          CUSTOM_HOLIDAYS: ${{ vars.CUSTOM_HOLIDAYS }}
+          DATES: ${{ vars.DATES }}
           SEATS: ${{ vars.SEATS }}
           MIN_TICKETS: ${{ vars.MIN_TICKETS }}
           NOTIFY_MODE: ${{ vars.NOTIFY_MODE }}
@@ -61,7 +56,6 @@ jobs:
           missing = [k for k in required if not os.environ.get(k)]
           if missing:
               raise SystemExit(f"缺少必要配置，请在仓库 Settings 里设置: {', '.join(missing)}")
-          mode = os.environ.get("DATE_MODE", "weekday")
           # 车次支持多个，逗号/中文逗号分隔，统一转大写、去重保序
           raw_codes = os.environ["TRAIN_CODE"].replace("，", ",")
           train_codes, seen = [], set()
@@ -72,10 +66,38 @@ jobs:
                   train_codes.append(c)
           if not train_codes:
               raise SystemExit("TRAIN_CODE 未填任何车次")
+          # 日期来源：优先 DATES 变量；未设置则读仓库 config.json 里已提交的 dates。
+          # 两种都按逗号/中文逗号分隔，去重保序。改日期只需改 config.json 或 DATES 变量。
+          repo_dates = []
+          try:
+              with open("config.json", encoding="utf-8") as f:
+                  prev = json.load(f)
+              v = prev.get("dates", prev.get("date", []))
+              if isinstance(v, str):
+                  v = [v]
+              for item in v:
+                  for d in str(item).replace("，", ",").split(","):
+                      d = d.strip()
+                      if d and d not in repo_dates:
+                          repo_dates.append(d)
+          except Exception:
+              pass
+          raw_dates = os.environ.get("DATES", "").replace("，", ",")
+          dates, seen_d = [], set()
+          for d in raw_dates.split(","):
+              d = d.strip()
+              if d and d not in seen_d:
+                  seen_d.add(d)
+                  dates.append(d)
+          if not dates:
+              dates = repo_dates
+          if not dates:
+              raise SystemExit("未配置任何日期：请在 config.json 填 dates，或设置 DATES 变量（如 2026-12-18,2026-12-25）")
           cfg = {
               "from_station": os.environ["FROM_STATION"],
               "to_station": os.environ["TO_STATION"],
               "train_codes": train_codes,
+              "dates": dates,
               "seats": [s.strip() for s in os.environ.get("SEATS", "二等座,无座").split(",") if s.strip()],
               "min_tickets": int(os.environ.get("MIN_TICKETS", "3")),
               "pushplus_token": os.environ["TOKEN"],
@@ -86,35 +108,14 @@ jobs:
           # 监控时间窗口（北京时间），默认 07:30-24:00
           cfg["active_window_start"] = os.environ.get("ACTIVE_WINDOW_START", "07:30").strip() or "07:30"
           cfg["active_window_end"] = os.environ.get("ACTIVE_WINDOW_END", "24:00").strip() or "24:00"
-          # 节假日调整：默认开启；传 "false" 关闭
-          cfg["holiday_shift"] = os.environ.get("HOLIDAY_SHIFT", "true").strip().lower() != "false"
-          raw_holidays = os.environ.get("CUSTOM_HOLIDAYS", "").strip()
-          if raw_holidays:
-              try:
-                  cfg["custom_holidays"] = json.loads(raw_holidays)
-              except json.JSONDecodeError:
-                  raise SystemExit("CUSTOM_HOLIDAYS 不是合法 JSON，请检查格式")
-          else:
-              cfg["custom_holidays"] = []
-          if mode == "weekday":
-              cfg["date_mode"] = "weekday"
-              cfg["target_weekday"] = int(os.environ.get("TARGET_WEEKDAY", "5"))  # 5=周五
-              cfg["weeks_ahead"] = int(os.environ.get("WEEKS_AHEAD", "2"))
-              desc = f"自动未来 {cfg['weeks_ahead']} 个周{cfg['target_weekday']}"
-          else:
-              cfg["date_mode"] = "fixed"
-              cfg["date"] = os.environ.get("DATE", "")
-              desc = cfg["date"]
-          if cfg["holiday_shift"]:
-              desc += " | 节假日自动改监控节前一天"
+          desc = "/".join(dates)
           with open("config.json", "w", encoding="utf-8") as f:
               json.dump(cfg, f, ensure_ascii=False, indent=2)
           print("配置注入完成:", cfg["from_station"], "->", cfg["to_station"],
                 "| 车次:", "/".join(train_codes), f"({len(train_codes)}趟)",
                 "| 日期:", desc, "| 席别:", cfg["seats"], "| 余票需 >", cfg["min_tickets"], "张",
                 "| 推送模式:", "每次都推" if cfg["notify_mode"] == "always" else "跳变推一次",
-                "| 监控窗口(北京):", cfg["active_window_start"], "-", cfg["active_window_end"],
-                "| 自定义节假日:", len(cfg["custom_holidays"]), "条")
+                "| 监控窗口(北京):", cfg["active_window_start"], "-", cfg["active_window_end"])
           PY
 
       - name: 运行余票监控脚本
