@@ -4,13 +4,41 @@ name: 火车票余票监控
 #   目标窗口：北京时间 07:30 - 24:00（= UTC 23:30 - 16:00），每 10 分钟
 #   '30,40,50 23 * * *'   UTC 23:30/40/50 → 北京 07:30/40/50
 #   '*/10 0-15 * * *'     UTC 00:00-15:50 → 北京 08:00-23:50
-# 说明：内置 schedule 在本账号上不触发，实际由 cron-job.org 每 10 分钟调 API 触发；
+# 说明：内置 schedule 在本账号上不触发，实际由 cron-job.org 定时调 API 触发；
 #       主程序另有北京时间窗口守卫做双保险，窗口外触发会直接跳过。
 on:
   schedule:
     - cron: '30,40,50 23 * * *'
     - cron: '*/10 0-15 * * *'
-  workflow_dispatch:  # 允许在网页手动点 "Run workflow" 做测试
+  # 参数可直接写在 cron-job.org 的 POST body 里，通过 inputs 传入。
+  # 优先级：cron-job inputs > 仓库 Variables > 仓库 config.json
+  # 全部留空时按后者回退，因此旧的 {"ref":"main"} body 仍然可用。
+  workflow_dispatch:
+    inputs:
+      from_station:
+        description: '出发站中文名（留空则用仓库配置）'
+        required: false
+        type: string
+      to_station:
+        description: '到达站中文名（留空则用仓库配置）'
+        required: false
+        type: string
+      train_codes:
+        description: '车次号，多个用逗号分隔，如 G1616,D2282（留空则用仓库配置）'
+        required: false
+        type: string
+      dates:
+        description: '乘车日期，多个用逗号分隔，如 2026-12-18,2026-12-25（留空则用仓库配置）'
+        required: false
+        type: string
+      seats:
+        description: '席别，逗号分隔，如 二等座,无座（留空则用仓库配置）'
+        required: false
+        type: string
+      min_tickets:
+        description: '余票阈值，整数（留空则用仓库配置）'
+        required: false
+        type: string
 
 # 避免上一次没跑完时新的运行重叠
 concurrency:
@@ -37,85 +65,111 @@ jobs:
       - name: 安装依赖
         run: pip install requests
 
-      - name: 注入配置（车次信息来自 Variables，token 来自 Secrets）
+      - name: 注入配置（优先级：cron-job inputs > 仓库 Variables > config.json；token 来自 Secrets）
         env:
-          FROM_STATION: ${{ vars.FROM_STATION }}
-          TO_STATION: ${{ vars.TO_STATION }}
-          TRAIN_CODE: ${{ vars.TRAIN_CODE }}
-          DATES: ${{ vars.DATES }}
-          SEATS: ${{ vars.SEATS }}
-          MIN_TICKETS: ${{ vars.MIN_TICKETS }}
-          NOTIFY_MODE: ${{ vars.NOTIFY_MODE }}
-          ACTIVE_WINDOW_START: ${{ vars.ACTIVE_WINDOW_START }}
-          ACTIVE_WINDOW_END: ${{ vars.ACTIVE_WINDOW_END }}
+          IN_FROM: ${{ inputs.from_station }}
+          IN_TO: ${{ inputs.to_station }}
+          IN_TRAINS: ${{ inputs.train_codes }}
+          IN_DATES: ${{ inputs.dates }}
+          IN_SEATS: ${{ inputs.seats }}
+          IN_MIN: ${{ inputs.min_tickets }}
+          VAR_FROM: ${{ vars.FROM_STATION }}
+          VAR_TO: ${{ vars.TO_STATION }}
+          VAR_TRAINS: ${{ vars.TRAIN_CODE }}
+          VAR_DATES: ${{ vars.DATES }}
+          VAR_SEATS: ${{ vars.SEATS }}
+          VAR_MIN: ${{ vars.MIN_TICKETS }}
+          VAR_NOTIFY: ${{ vars.NOTIFY_MODE }}
+          VAR_WIN_START: ${{ vars.ACTIVE_WINDOW_START }}
+          VAR_WIN_END: ${{ vars.ACTIVE_WINDOW_END }}
           TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: |
           python3 - <<'PY'
           import json, os
-          required = ["FROM_STATION", "TO_STATION", "TRAIN_CODE", "TOKEN"]
-          missing = [k for k in required if not os.environ.get(k)]
-          if missing:
-              raise SystemExit(f"缺少必要配置，请在仓库 Settings 里设置: {', '.join(missing)}")
-          # 车次支持多个，逗号/中文逗号分隔，统一转大写、去重保序
-          raw_codes = os.environ["TRAIN_CODE"].replace("，", ",")
-          train_codes, seen = [], set()
-          for c in raw_codes.split(","):
-              c = c.strip().upper()
-              if c and c not in seen:
-                  seen.add(c)
-                  train_codes.append(c)
-          if not train_codes:
-              raise SystemExit("TRAIN_CODE 未填任何车次")
-          # 日期来源：优先 DATES 变量；未设置则读仓库 config.json 里已提交的 dates。
-          # 两种都按逗号/中文逗号分隔，去重保序。改日期只需改 config.json 或 DATES 变量。
-          repo_dates = []
+
+          # 读取仓库里已提交的 config.json，作为最后一级兜底
+          prev = {}
           try:
               with open("config.json", encoding="utf-8") as f:
                   prev = json.load(f)
-              v = prev.get("dates", prev.get("date", []))
-              if isinstance(v, str):
-                  v = [v]
-              for item in v:
-                  for d in str(item).replace("，", ",").split(","):
-                      d = d.strip()
-                      if d and d not in repo_dates:
-                          repo_dates.append(d)
           except Exception:
               pass
-          raw_dates = os.environ.get("DATES", "").replace("，", ",")
-          dates, seen_d = [], set()
-          for d in raw_dates.split(","):
-              d = d.strip()
-              if d and d not in seen_d:
-                  seen_d.add(d)
-                  dates.append(d)
-          if not dates:
-              dates = repo_dates
-          if not dates:
-              raise SystemExit("未配置任何日期：请在 config.json 填 dates，或设置 DATES 变量（如 2026-12-18,2026-12-25）")
+
+          def as_csv(v):
+              if isinstance(v, list):
+                  return ",".join(str(x) for x in v)
+              return "" if v is None else str(v)
+
+          def pick(in_key, var_key, cfg_keys):
+              """优先级：cron-job input > 仓库 Variable > config.json"""
+              for key in (in_key, var_key):
+                  val = os.environ.get(key, "")
+                  if val and val.strip():
+                      return val.strip()
+              for k in cfg_keys:
+                  val = as_csv(prev.get(k, "")).strip()
+                  if val:
+                      return val
+              return ""
+
+          def split_csv(s):
+              out, seen = [], set()
+              for part in s.replace("，", ",").split(","):
+                  p = part.strip()
+                  if p and p not in seen:
+                      seen.add(p)
+                      out.append(p)
+              return out
+
+          from_station = pick("IN_FROM", "VAR_FROM", ["from_station"])
+          to_station   = pick("IN_TO", "VAR_TO", ["to_station"])
+          raw_codes    = pick("IN_TRAINS", "VAR_TRAINS", ["train_codes", "train_code"])
+          raw_dates    = pick("IN_DATES", "VAR_DATES", ["dates", "date"])
+          seats_raw    = pick("IN_SEATS", "VAR_SEATS", ["seats"]) or "二等座,无座"
+          min_raw      = pick("IN_MIN", "VAR_MIN", ["min_tickets"]) or "3"
+
+          missing = [n for n, v in (("出发站", from_station), ("到达站", to_station),
+                                    ("车次", raw_codes), ("日期", raw_dates)) if not v]
+          if not os.environ.get("TOKEN"):
+              missing.append("TOKEN(Secrets)")
+          if missing:
+              raise SystemExit("缺少必要配置: " + ", ".join(missing))
+
+          train_codes = [c.upper() for c in split_csv(raw_codes)]
+          dates = split_csv(raw_dates)
+          seats = split_csv(seats_raw)
+          try:
+              min_tickets = int(min_raw)
+          except ValueError:
+              raise SystemExit(f"MIN_TICKETS 不是整数: {min_raw}")
+
+          notify = (os.environ.get("VAR_NOTIFY", "") or "always").strip().lower()
+          if notify not in ("always", "on_change"):
+              notify = "always"
+          win_start = (os.environ.get("VAR_WIN_START", "") or "07:30").strip() or "07:30"
+          win_end   = (os.environ.get("VAR_WIN_END", "") or "24:00").strip() or "24:00"
+
           cfg = {
-              "from_station": os.environ["FROM_STATION"],
-              "to_station": os.environ["TO_STATION"],
+              "from_station": from_station,
+              "to_station": to_station,
               "train_codes": train_codes,
               "dates": dates,
-              "seats": [s.strip() for s in os.environ.get("SEATS", "二等座,无座").split(",") if s.strip()],
-              "min_tickets": int(os.environ.get("MIN_TICKETS", "3")),
+              "seats": seats,
+              "min_tickets": min_tickets,
               "pushplus_token": os.environ["TOKEN"],
+              "notify_mode": notify,
+              "active_window_start": win_start,
+              "active_window_end": win_end,
           }
-          # 推送模式：默认 always（每次检测到有票都推）；填 on_change 则只在跳变时推一次
-          nmode = os.environ.get("NOTIFY_MODE", "always").strip().lower()
-          cfg["notify_mode"] = nmode if nmode in ("always", "on_change") else "always"
-          # 监控时间窗口（北京时间），默认 07:30-24:00
-          cfg["active_window_start"] = os.environ.get("ACTIVE_WINDOW_START", "07:30").strip() or "07:30"
-          cfg["active_window_end"] = os.environ.get("ACTIVE_WINDOW_END", "24:00").strip() or "24:00"
-          desc = "/".join(dates)
           with open("config.json", "w", encoding="utf-8") as f:
               json.dump(cfg, f, ensure_ascii=False, indent=2)
-          print("配置注入完成:", cfg["from_station"], "->", cfg["to_station"],
+
+          print("配置注入完成:", from_station, "->", to_station,
                 "| 车次:", "/".join(train_codes), f"({len(train_codes)}趟)",
-                "| 日期:", desc, "| 席别:", cfg["seats"], "| 余票需 >", cfg["min_tickets"], "张",
-                "| 推送模式:", "每次都推" if cfg["notify_mode"] == "always" else "跳变推一次",
-                "| 监控窗口(北京):", cfg["active_window_start"], "-", cfg["active_window_end"])
+                "| 日期:", "/".join(dates),
+                "| 席别:", seats, "| 余票需 >", min_tickets, "张",
+                "| 推送模式:", "每次都推" if notify == "always" else "跳变推一次",
+                "| 监控窗口(北京):", win_start, "-", win_end)
           PY
 
       - name: 运行余票监控脚本
